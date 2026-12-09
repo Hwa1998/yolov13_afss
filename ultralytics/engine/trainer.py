@@ -289,29 +289,32 @@ class BaseTrainer:
         batch_size = self.batch_size // max(world_size, 1)
         self.train_loader = self.get_dataloader(self.trainset, batch_size=batch_size, rank=LOCAL_RANK, mode="train")
 
-        # AFSS: Initialize Anti-Forgetting Sampling Strategy if enabled
-        if getattr(self.args, "afss", False) and RANK in {-1, 0}:
+        # AFSS currently maintains sampler state locally and is therefore limited
+        # to single-process training. In DDP, fall back consistently on every rank
+        # instead of creating different numbers of batches on different ranks.
+        afss_requested = getattr(self.args, "afss", False)
+        if afss_requested and world_size > 1 and RANK == 0:
+            LOGGER.warning("AFSS currently supports single-GPU training only; using full-data DDP training.")
+        if afss_requested and world_size == 1 and RANK in {-1, 0}:
             from ultralytics.utils.afss import AFSSManager, AFSSBatchSampler, suggest_afss_params
             from ultralytics.data.build import build_dataloader as _build_dataloader
 
             n_train_images = len(self.train_loader.dataset)
+            nc = 10
+            if hasattr(self.train_loader.dataset, "data") and isinstance(self.train_loader.dataset.data, dict):
+                nc = self.train_loader.dataset.data.get("nc", nc)
+            elif hasattr(self, "model") and self.model is not None:
+                nc = getattr(self.model, "nc", nc)
 
             # --- Auto-tune or manual parameters ---
             if getattr(self.args, "afss_auto_tune", False):
-                # Get number of classes from dataset or model
-                nc = 10
-                if hasattr(self.train_loader.dataset, "data") and isinstance(self.train_loader.dataset.data, dict):
-                    nc = self.train_loader.dataset.data.get("nc", nc)
-                elif hasattr(self, "model") and self.model is not None:
-                    nc = getattr(self.model, "nc", nc)
-
                 tuned = suggest_afss_params(
                     num_images=n_train_images,
                     batch_size=batch_size,
                     epochs=self.epochs,
                     num_classes=nc,
-                    easy_thresh=getattr(self.args, "afss_easy_thresh", 0.8),
-                    hard_thresh=getattr(self.args, "afss_hard_thresh", 0.3),
+                    easy_thresh=getattr(self.args, "afss_easy_thresh", 0.85),
+                    hard_thresh=getattr(self.args, "afss_hard_thresh", 0.55),
                 )
                 if not tuned.get("afss", True):
                     LOGGER.warning("AFSS auto-tune: disabling AFSS (dataset too small).")
@@ -326,8 +329,8 @@ class BaseTrainer:
                     warmup_epochs = tuned["afss_warmup_epochs"]
             else:
                 # Manual mode: use user-provided or default values
-                easy_thresh = getattr(self.args, "afss_easy_thresh", 0.8)
-                hard_thresh = getattr(self.args, "afss_hard_thresh", 0.3)
+                easy_thresh = getattr(self.args, "afss_easy_thresh", 0.85)
+                hard_thresh = getattr(self.args, "afss_hard_thresh", 0.55)
                 easy_ratio = getattr(self.args, "afss_easy_ratio", 0.02)
                 moderate_ratio = getattr(self.args, "afss_moderate_ratio", 0.4)
                 update_interval = getattr(self.args, "afss_update_interval", 5)
@@ -344,12 +347,28 @@ class BaseTrainer:
                     moderate_ratio=moderate_ratio,
                     update_interval=update_interval,
                     warmup_epochs=warmup_epochs,
+                    # P0-P2 optimization params
+                    total_epochs=self.epochs,
+                    progressive_ratio=getattr(self.args, "afss_progressive_ratio", True),
+                    dynamic_thresh=getattr(self.args, "afss_dynamic_thresh", True),
+                    object_level=getattr(self.args, "afss_object_level", True),
+                    class_aware=getattr(self.args, "afss_class_aware", True),
+                    multi_adapt=getattr(self.args, "afss_multi_adapt", True),
+                    progressive_easy_max=getattr(self.args, "afss_progressive_easy_max", 0.15),
+                    progressive_mod_max=getattr(self.args, "afss_progressive_mod_max", 0.70),
+                    dynamic_thresh_max_easy=getattr(self.args, "afss_dynamic_thresh_max_easy", 0.92),
+                    dynamic_thresh_max_hard=getattr(self.args, "afss_dynamic_thresh_max_hard", 0.65),
+                    small_area_ratio=getattr(self.args, "afss_small_area_ratio", 0.02),
+                    weak_class_thresh=getattr(self.args, "afss_weak_class_thresh", 0.7),
+                    num_classes=nc,
                 )
                 afss_batch_sampler = AFSSBatchSampler(
                     afss_manager=self.afss_manager,
                     batch_size=batch_size,
                     drop_last=False,
                 )
+                # Store original train_loader for potential P0-6 fallback
+                self._original_train_loader = self.train_loader
                 # Rebuild train_loader with AFSS batch sampler
                 self.train_loader = _build_dataloader(
                     self.train_loader.dataset,
@@ -366,7 +385,12 @@ class BaseTrainer:
                     f"easy_ratio={self.afss_manager.easy_ratio}, "
                     f"moderate_ratio={self.afss_manager.moderate_ratio}, "
                     f"update every {self.afss_manager.update_interval} epochs, "
-                    f"warmup {self.afss_manager.warmup_epochs} epochs"
+                    f"warmup {self.afss_manager.warmup_epochs} epochs, "
+                    f"progressive_ratio={self.afss_manager.progressive_ratio}, "
+                    f"dynamic_thresh={self.afss_manager.dynamic_thresh}, "
+                    f"object_level={self.afss_manager.object_level}, "
+                    f"class_aware={self.afss_manager.class_aware}, "
+                    f"multi_adapt={self.afss_manager.multi_adapt}"
                 )
 
         if RANK in {-1, 0}:
@@ -399,6 +423,51 @@ class BaseTrainer:
         self.resume_training(ckpt)
         self.scheduler.last_epoch = self.start_epoch - 1  # do not move
         self.run_callbacks("on_pretrain_routine_end")
+
+    def _check_afss_health(self, epoch: int):
+        """
+        P0-6: Monitor AFSS performance and auto-disable if validation mAP degrades.
+
+        Tracks validation mAP relative to the baseline established when AFSS first
+        activated. If mAP drops below 98% of baseline for 3 consecutive checks,
+        AFSS is automatically disabled and training falls back to full-data mode.
+        """
+        if not hasattr(self, "afss_manager") or self.afss_manager is None:
+            return
+
+        # Only check after AFSS has been active for a while
+        if epoch < self.afss_manager.warmup_epochs + 10:
+            return
+
+        # BaseTrainer.validate() returns metrics separately from the scalar
+        # fitness stored on self.fitness; fitness is not a key in self.metrics.
+        current_map = float(getattr(self, "fitness", 0) or 0)
+        if current_map <= 0:
+            return  # no validation done yet
+
+        if not hasattr(self, "_afss_baseline_map"):
+            self._afss_baseline_map = current_map
+            self._afss_bad_epochs = 0
+            return
+
+        # Check if performance degraded below 98% of baseline
+        if current_map < self._afss_baseline_map * 0.98:
+            self._afss_bad_epochs += 1
+            LOGGER.warning(
+                f"AFSS Health: val fitness {current_map:.4f} below baseline "
+                f"{self._afss_baseline_map:.4f} (bad epochs: {self._afss_bad_epochs}/3)"
+            )
+            if self._afss_bad_epochs >= 3:
+                LOGGER.warning(
+                    "AFSS Health: Auto-disabling AFSS — validation performance degraded. "
+                    "Falling back to full-data training."
+                )
+                self.afss_manager = None
+                if hasattr(self, "_original_train_loader") and self._original_train_loader is not None:
+                    self.train_loader = self._original_train_loader
+        else:
+            self._afss_bad_epochs = 0
+            self._afss_baseline_map = max(self._afss_baseline_map, current_map)
 
     def _do_train(self, world_size=1):
         """Train completed, evaluate and plot if specified by arguments."""
@@ -536,21 +605,34 @@ class BaseTrainer:
                 if self.afss_manager and hasattr(self, "compute_per_image_metrics"):
                     if self.afss_manager.should_update(epoch + 1):
                         LOGGER.info(f"\nAFSS: Updating image states at epoch {epoch + 1}...")
-                        indices, precisions, recalls = self.compute_per_image_metrics()
-                        self.afss_manager.update_metrics(indices, precisions, recalls, epoch)
+                        results = self.compute_per_image_metrics()
+                        # Unpack dict from P1-3/P2-8 updated method
+                        self.afss_manager.update_metrics(
+                            image_indices=results["indices"],
+                            precisions=results["precisions"],
+                            recalls=results["recalls"],
+                            current_epoch=epoch,
+                            missed_small_flags=results.get("missed_small_flags"),
+                            missed_rare_flags=results.get("missed_rare_flags"),
+                            image_classes_list=results.get("image_classes_list"),
+                        )
                         stats = self.afss_manager.get_stats()
                         LOGGER.info(
                             f"AFSS: Easy={stats['easy']}({stats['easy_pct']:.1f}%) "
                             f"Moderate={stats['moderate']}({stats['moderate_pct']:.1f}%) "
                             f"Hard={stats['hard']}({stats['hard_pct']:.1f}%) "
-                            f"MeanS={stats['mean_sufficiency']:.3f}"
+                            f"MeanS={stats['mean_sufficiency']:.3f} "
+                            f"[thresh E={stats['cur_easy_thresh']:.2f} H={stats['cur_hard_thresh']:.2f} "
+                            f"ratio E={stats['cur_easy_ratio']:.3f} M={stats['cur_moderate_ratio']:.3f} "
+                            f"weak_cls={stats['weak_classes']}]"
                         )
 
-                        # AFSS: Adapt ratios after first update based on real distribution
+                        # AFSS: Adapt ratios based on real distribution (P1-5: multi-round)
                         adapt_info = self.afss_manager.adapt_ratios(self.batch_size)
                         if adapt_info:
                             LOGGER.info(
-                                f"AFSS: Adapted ratios based on real distribution "
+                                f"AFSS: Adapted ratios (adapt #{adapt_info.get('adapt_count', '?')}) "
+                                f"based on real distribution "
                                 f"(Easy {adapt_info['n_easy']}, Moderate {adapt_info['n_moderate']}, "
                                 f"Hard {adapt_info['n_hard']})\n"
                                 f"  easy_ratio: {adapt_info['old_easy_ratio']:.3f} → {adapt_info['new_easy_ratio']:.3f}\n"
@@ -558,6 +640,10 @@ class BaseTrainer:
                                 f"  active set: {adapt_info['active']:,} / {self.afss_manager.num_images:,} "
                                 f"({adapt_info['active_ratio']:.0%})"
                             )
+
+                # P0-6: Auto-fallback — disable AFSS if validation mAP degrades
+                if self.afss_manager and getattr(self.args, "afss_auto_fallback", True):
+                    self._check_afss_health(epoch)
 
             # Scheduler
             t = time.time()

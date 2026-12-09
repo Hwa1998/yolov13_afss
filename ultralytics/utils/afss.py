@@ -14,6 +14,13 @@ Core idea:
         * Easy: ~2% (forced review + random diversity)
     - Update states every N epochs to avoid overhead
 
+Optimizations (P0-P2):
+    P0-1: Progressive easy/moderate ratio — increase ratios in late training for deep feature refinement
+    P0-2: Dynamic thresholds — raise easy_thresh/hard_thresh over time to keep more images in Moderate
+    P1-3: Object-level sufficiency — downgrade Easy to Moderate if small/rare objects are still missed
+    P1-4: Class-aware sampling — force-include images containing weak classes
+    P1-5: Multi-round adapt_ratios — re-adapt periodically instead of only once
+
 Usage:
     from ultralytics.utils.afss import AFSSManager, AFSSBatchSampler
 
@@ -43,14 +50,28 @@ class AFSSManager:
     def __init__(
         self,
         num_images: int,
-        easy_thresh: float = 0.8,
-        hard_thresh: float = 0.3,
+        easy_thresh: float = 0.85,
+        hard_thresh: float = 0.55,
         easy_ratio: float = 0.02,
         moderate_ratio: float = 0.4,
         update_interval: int = 5,
         easy_review_interval: int = 10,
         moderate_review_interval: int = 3,
         warmup_epochs: int = 10,
+        # P0-P2 optimization params
+        total_epochs: int = 300,
+        progressive_ratio: bool = True,
+        dynamic_thresh: bool = True,
+        object_level: bool = True,
+        class_aware: bool = True,
+        multi_adapt: bool = True,
+        progressive_easy_max: float = 0.15,
+        progressive_mod_max: float = 0.70,
+        dynamic_thresh_max_easy: float = 0.92,
+        dynamic_thresh_max_hard: float = 0.65,
+        small_area_ratio: float = 0.02,
+        weak_class_thresh: float = 0.7,
+        num_classes: int = 80,
     ):
         """
         Initialize AFSS manager.
@@ -65,6 +86,19 @@ class AFSSManager:
             easy_review_interval: Max epochs an Easy image can go without being reviewed.
             moderate_review_interval: Max epochs a Moderate image can go without being reviewed.
             warmup_epochs: Number of initial epochs where all images participate (no AFSS).
+            total_epochs: Total training epochs (for progressive ratio / dynamic threshold).
+            progressive_ratio: P0-1 — progressively increase ratios in late training.
+            dynamic_thresh: P0-2 — dynamically raise thresholds over time.
+            object_level: P1-3 — object-level sufficiency (downgrade Easy if small/rare objects missed).
+            class_aware: P1-4 — class-aware sampling (force-include images with weak classes).
+            multi_adapt: P1-5 — re-run adapt_ratios periodically instead of only once.
+            progressive_easy_max: Max easy_ratio when progressive ratio is enabled.
+            progressive_mod_max: Max moderate_ratio when progressive ratio is enabled.
+            dynamic_thresh_max_easy: Max easy_thresh when dynamic threshold is enabled.
+            dynamic_thresh_max_hard: Max hard_thresh when dynamic threshold is enabled.
+            small_area_ratio: Objects smaller than this fraction of image area are "small".
+            weak_class_thresh: Classes with mean sufficiency below this are "weak".
+            num_classes: Number of detection classes (for class-aware sampling).
         """
         self.num_images = num_images
         self.easy_thresh = easy_thresh
@@ -76,12 +110,41 @@ class AFSSManager:
         self.moderate_review_interval = moderate_review_interval
         self.warmup_epochs = warmup_epochs
 
+        # P0-P2 optimization config
+        self.total_epochs = total_epochs
+        self.progressive_ratio = progressive_ratio
+        self.dynamic_thresh = dynamic_thresh
+        self.object_level = object_level
+        self.class_aware = class_aware
+        self.multi_adapt = multi_adapt
+        self.progressive_easy_max = progressive_easy_max
+        self.progressive_mod_max = progressive_mod_max
+        self.dynamic_thresh_max_easy = dynamic_thresh_max_easy
+        self.dynamic_thresh_max_hard = dynamic_thresh_max_hard
+        self.small_area_ratio = small_area_ratio
+        self.weak_class_thresh = weak_class_thresh
+        self.num_classes = num_classes
+
+        # Store base ratios for progressive scaling
+        self._base_easy_ratio = easy_ratio
+        self._base_moderate_ratio = moderate_ratio
+        self._base_easy_thresh = easy_thresh
+        self._base_hard_thresh = hard_thresh
+
         # Per-image state arrays (numpy for efficiency)
         # Initialize all as Hard (sufficiency=0) so all images participate initially
         self.precision = np.zeros(num_images, dtype=np.float32)
         self.recall = np.zeros(num_images, dtype=np.float32)
         self.sufficiency = np.zeros(num_images, dtype=np.float32)  # min(P, R)
         self.last_used_epoch = np.full(num_images, -1, dtype=np.int32)  # -1 means never used
+
+        # P1-3: Object-level info — per-image flags for missed small/rare objects
+        self.has_missed_small = np.zeros(num_images, dtype=bool)
+        self.has_missed_rare = np.zeros(num_images, dtype=bool)
+
+        # P1-4: Class-aware — which classes each image contains
+        self.image_classes: List[List[int]] = [[] for _ in range(num_images)]
+        self._weak_classes: set = set()
 
         # Current epoch tracker (set externally by trainer)
         self.current_epoch: int = 0
@@ -92,8 +155,46 @@ class AFSSManager:
         self._hard_indices: List[int] = []
         self._classify_dirty = True  # needs reclassification after update
 
-        # Adaptive tuning: adjust ratios after first real distribution is known
+        # Adaptive tuning: adjust ratios after real distribution is known
         self._adapted = False
+        self._adapt_count = 0  # P1-5: track number of adapt calls
+
+    def _compute_progress(self) -> float:
+        """Compute training progress in [0, 1] for progressive/dynamic features."""
+        if self.total_epochs <= self.warmup_epochs:
+            return 1.0
+        progress = (self.current_epoch - self.warmup_epochs) / max(1, self.total_epochs - self.warmup_epochs)
+        return min(1.0, max(0.0, progress))
+
+    def _get_dynamic_easy_thresh(self) -> float:
+        """P0-2: Get current easy_thresh, dynamically raised with training progress."""
+        if not self.dynamic_thresh:
+            return self.easy_thresh
+        progress = self._compute_progress()
+        return self._base_easy_thresh + (self.dynamic_thresh_max_easy - self._base_easy_thresh) * progress
+
+    def _get_dynamic_hard_thresh(self) -> float:
+        """P0-2: Get current hard_thresh, dynamically raised with training progress."""
+        if not self.dynamic_thresh:
+            return self.hard_thresh
+        progress = self._compute_progress()
+        return self._base_hard_thresh + (self.dynamic_thresh_max_hard - self._base_hard_thresh) * progress
+
+    def _get_dynamic_easy_ratio(self) -> float:
+        """P0-1: Increase Easy sampling without decreasing an auto-tuned base ratio."""
+        if not self.progressive_ratio:
+            return self.easy_ratio
+        progress = self._compute_progress()
+        target = max(self.easy_ratio, self.progressive_easy_max)
+        return self.easy_ratio + (target - self.easy_ratio) * progress
+
+    def _get_dynamic_moderate_ratio(self) -> float:
+        """P0-1: Increase Moderate sampling without decreasing an auto-tuned base ratio."""
+        if not self.progressive_ratio:
+            return self.moderate_ratio
+        progress = self._compute_progress()
+        target = max(self.moderate_ratio, self.progressive_mod_max)
+        return self.moderate_ratio + (target - self.moderate_ratio) * progress
 
     def update_metrics(
         self,
@@ -101,6 +202,11 @@ class AFSSManager:
         precisions: np.ndarray,
         recalls: np.ndarray,
         current_epoch: int,
+        # P1-3: Object-level info (optional)
+        missed_small_flags: Optional[np.ndarray] = None,
+        missed_rare_flags: Optional[np.ndarray] = None,
+        # P1-4: Class info (optional)
+        image_classes_list: Optional[List[List[int]]] = None,
     ) -> None:
         """
         Update precision/recall for specified images and recompute sufficiency.
@@ -110,6 +216,9 @@ class AFSSManager:
             precisions: Per-image precision values (same length as image_indices).
             recalls: Per-image recall values (same length as image_indices).
             current_epoch: The epoch at which this evaluation was performed.
+            missed_small_flags: P1-3 — bool array, True if image has missed small objects.
+            missed_rare_flags: P1-3 — bool array, True if image has missed rare-class objects.
+            image_classes_list: P1-4 — list of class lists for each evaluated image.
         """
         image_indices = np.asarray(image_indices, dtype=np.int64)
         precisions = np.asarray(precisions, dtype=np.float32)
@@ -119,13 +228,45 @@ class AFSSManager:
         self.recall[image_indices] = recalls
         self.sufficiency[image_indices] = np.minimum(precisions, recalls)
 
-        # Mark images that have been used (participated in this epoch's evaluation pass)
-        # Note: last_used_epoch is updated in sample_indices for images that actually trained
+        # P1-3: Update object-level flags
+        if self.object_level and missed_small_flags is not None:
+            self.has_missed_small[image_indices] = missed_small_flags
+        if self.object_level and missed_rare_flags is not None:
+            self.has_missed_rare[image_indices] = missed_rare_flags
+
+        # P1-4: Update image class info
+        if self.class_aware and image_classes_list is not None:
+            for i, idx in enumerate(image_indices):
+                if i < len(image_classes_list):
+                    self.image_classes[idx] = list(image_classes_list[i])
+
+            # Recompute weak classes
+            self._compute_weak_classes()
+
         self._classify_dirty = True
+
+    def _compute_weak_classes(self) -> None:
+        """P1-4: Identify classes with low mean sufficiency across their images."""
+        class_sufficiencies: Dict[int, List[float]] = {}
+        for idx in range(self.num_images):
+            s = self.sufficiency[idx]
+            for cls in self.image_classes[idx]:
+                if cls not in class_sufficiencies:
+                    class_sufficiencies[cls] = []
+                class_sufficiencies[cls].append(s)
+
+        self._weak_classes = set()
+        for cls, suffs in class_sufficiencies.items():
+            mean_s = sum(suffs) / len(suffs) if suffs else 0.0
+            if mean_s < self.weak_class_thresh:
+                self._weak_classes.add(cls)
 
     def classify_images(self) -> Tuple[List[int], List[int], List[int]]:
         """
         Classify all images into Easy / Moderate / Hard based on sufficiency.
+
+        P0-2: Uses dynamic thresholds that increase with training progress.
+        P1-3: Downgrades Easy to Moderate if small/rare objects are still missed.
 
         Returns:
             Tuple of (easy_indices, moderate_indices, hard_indices).
@@ -133,12 +274,23 @@ class AFSSManager:
         if not self._classify_dirty:
             return self._easy_indices, self._moderate_indices, self._hard_indices
 
+        # P0-2: Dynamic thresholds
+        cur_easy_thresh = self._get_dynamic_easy_thresh()
+        cur_hard_thresh = self._get_dynamic_hard_thresh()
+
         easy, moderate, hard = [], [], []
         for i in range(self.num_images):
             s = self.sufficiency[i]
-            if s >= self.easy_thresh:
+
+            # P1-3: Object-level downgrade — if still missing small/rare objects, not truly Easy
+            has_critical_miss = (
+                self.object_level and
+                (self.has_missed_small[i] or self.has_missed_rare[i])
+            )
+
+            if s >= cur_easy_thresh and not has_critical_miss:
                 easy.append(i)
-            elif s < self.hard_thresh:
+            elif s < cur_hard_thresh:
                 hard.append(i)
             else:
                 moderate.append(i)
@@ -157,8 +309,11 @@ class AFSSManager:
         During warmup (epoch < warmup_epochs), all images participate.
         Otherwise, applies three-tiered sampling:
             - Hard: 100% full coverage
-            - Moderate: ~40% (forced coverage + random fill)
-            - Easy: ~2% (forced review + random diversity)
+            - Moderate: dynamic ratio (forced coverage + random fill)
+            - Easy: dynamic ratio (forced review + random diversity)
+
+        P0-1: Ratios progressively increase with training progress.
+        P1-4: Images containing weak classes are force-included.
 
         Args:
             current_epoch: The current training epoch number (0-based).
@@ -174,21 +329,48 @@ class AFSSManager:
             self.last_used_epoch[:] = current_epoch
             return all_indices
 
+        # Thresholds depend on epoch, so cached classes must be refreshed every epoch.
+        if self.dynamic_thresh:
+            self._classify_dirty = True
         easy, moderate, hard = self.classify_images()
         selected = []
+
+        # P0-1: Get dynamic ratios
+        cur_easy_ratio = self._get_dynamic_easy_ratio()
+        cur_moderate_ratio = self._get_dynamic_moderate_ratio()
+
+        # P1-4: Class-aware — force-include images with weak classes
+        weak_image_set = set()
+        if self.class_aware and self._weak_classes:
+            for idx in easy + moderate:
+                if any(c in self._weak_classes for c in self.image_classes[idx]):
+                    weak_image_set.add(idx)
 
         # --- Hard images: 100% full coverage ---
         selected.extend(hard)
         for idx in hard:
             self.last_used_epoch[idx] = current_epoch
 
-        # --- Moderate images: ~40% with short-term coverage ---
+        # --- P1-4: Force-include weak-class images (from Easy + Moderate) ---
+        if weak_image_set:
+            for idx in weak_image_set:
+                if idx not in set(selected):
+                    selected.append(idx)
+                    self.last_used_epoch[idx] = current_epoch
+            LOGGER.debug(
+                f"AFSS: Force-included {len(weak_image_set)} images with weak classes "
+                f"(weak classes: {sorted(self._weak_classes)})"
+            )
+
+        # --- Moderate images: dynamic ratio (forced coverage + random fill) ---
         if moderate:
-            n_moderate_target = max(1, int(len(moderate) * self.moderate_ratio))
+            # Exclude already-selected weak-class images from moderate pool
+            mod_pool = [idx for idx in moderate if idx not in weak_image_set]
+            n_moderate_target = max(1, int(len(moderate) * cur_moderate_ratio))
 
             # Forced coverage: images not used in last `moderate_review_interval` epochs
             forced = [
-                idx for idx in moderate
+                idx for idx in mod_pool
                 if (current_epoch - self.last_used_epoch[idx]) >= self.moderate_review_interval
             ]
             # Cap forced to target
@@ -200,7 +382,8 @@ class AFSSManager:
                 self.last_used_epoch[idx] = current_epoch
 
             # Random fill from remaining moderate
-            remaining = [idx for idx in moderate if idx not in set(forced)]
+            forced_set = set(forced)
+            remaining = [idx for idx in mod_pool if idx not in forced_set]
             n_random = max(0, n_moderate_target - len(forced))
             if remaining and n_random > 0:
                 n_random = min(n_random, len(remaining))
@@ -209,16 +392,17 @@ class AFSSManager:
                 for idx in random_fill:
                     self.last_used_epoch[idx] = current_epoch
 
-        # --- Easy images: ~2% with continuous review ---
+        # --- Easy images: dynamic ratio (forced review + random diversity) ---
         if easy:
-            n_easy_target = max(1, int(len(easy) * self.easy_ratio))
-            # Split target: half forced review, half random diversity
-            n_forced = max(1, n_easy_target // 2)
-            n_random = max(1, n_easy_target - n_forced)
+            # Exclude already-selected weak-class images from easy pool
+            easy_pool = [idx for idx in easy if idx not in weak_image_set]
+            n_easy_target = max(1, int(len(easy) * cur_easy_ratio))
+            # Split target: half forced review, half random diversity (forced never exceeds half)
+            n_forced = n_easy_target // 2
 
             # Forced review: images not used in last `easy_review_interval` epochs
             forced = [
-                idx for idx in easy
+                idx for idx in easy_pool
                 if (current_epoch - self.last_used_epoch[idx]) >= self.easy_review_interval
             ]
             if len(forced) > n_forced:
@@ -229,7 +413,10 @@ class AFSSManager:
                 self.last_used_epoch[idx] = current_epoch
 
             # Random diversity from remaining easy
-            remaining = [idx for idx in easy if idx not in set(forced)]
+            forced_set = set(forced)
+            remaining = [idx for idx in easy_pool if idx not in forced_set]
+            # Keep the Easy quota strictly conserved: fill whatever forced review did not cover
+            n_random = n_easy_target - len(forced)
             if remaining and n_random > 0:
                 n_random = min(n_random, len(remaining))
                 random_fill = random.sample(remaining, n_random)
@@ -285,15 +472,22 @@ class AFSSManager:
             "moderate_pct": 100.0 * len(moderate) / total if total > 0 else 0,
             "hard_pct": 100.0 * len(hard) / total if total > 0 else 0,
             "mean_sufficiency": float(self.sufficiency.mean()),
+            "cur_easy_thresh": self._get_dynamic_easy_thresh(),
+            "cur_hard_thresh": self._get_dynamic_hard_thresh(),
+            "cur_easy_ratio": self._get_dynamic_easy_ratio(),
+            "cur_moderate_ratio": self._get_dynamic_moderate_ratio(),
+            "weak_classes": len(self._weak_classes),
         }
 
     def adapt_ratios(self, batch_size: int = 16) -> Optional[Dict]:
         """
         Adjust easy_ratio / moderate_ratio based on actual difficulty distribution.
 
-        Should be called once, after the first AFSS update (when real P/R values
-        are available from compute_per_image_metrics).  Uses the actual
-        Easy/Moderate/Hard counts to ensure the active set is large enough.
+        P1-5: With multi_adapt=True, re-runs every 3 evaluation cycles instead of only once.
+
+        Should be called after each AFSS update (when real P/R values are available
+        from compute_per_image_metrics). Uses the actual Easy/Moderate/Hard counts
+        to ensure the active set is large enough.
 
         Args:
             batch_size: Training batch size, used for minimum-batches constraint.
@@ -301,8 +495,15 @@ class AFSSManager:
         Returns:
             Dict describing the adaptation if ratios were changed, else None.
         """
-        if self._adapted:
-            return None
+        # P1-5: Multi-round adapt logic
+        if self._adapted and not self.multi_adapt:
+            return None  # original behavior: only once
+
+        if self._adapted and self.multi_adapt:
+            # Re-adapt every 3 evaluation cycles
+            if self._adapt_count % 3 != 0:
+                self._adapt_count += 1
+                return None
 
         easy, moderate, hard = self.classify_images()
         n_easy = len(easy)
@@ -312,55 +513,60 @@ class AFSSManager:
         if n_total == 0:
             return None
 
-        old_er = self.easy_ratio
-        old_mr = self.moderate_ratio
+        old_er = self._base_easy_ratio
+        old_mr = self._base_moderate_ratio
 
-        # Current active set with real distribution
-        active = n_hard + int(n_mod * self.moderate_ratio) + int(n_easy * self.easy_ratio)
+        # Current active set with real distribution (using base ratios)
+        active = n_hard + int(n_mod * self._base_moderate_ratio) + int(n_easy * self._base_easy_ratio)
         active_ratio = active / n_total
 
         # Minimum constraints
         min_active_ratio = 0.25
         min_active_count = max(batch_size * 16, batch_size * 5)
 
-        # Iteratively bump ratios until constraints are met
+        # Iteratively bump base ratios until constraints are met
         max_iter = 50
         for _ in range(max_iter):
             if active_ratio >= min_active_ratio and active >= min_active_count:
                 break
             bumped = False
-            if self.easy_ratio < 0.80:
-                self.easy_ratio = min(0.80, self.easy_ratio * 1.15)
+            if self._base_easy_ratio < 0.80:
+                self._base_easy_ratio = min(0.80, self._base_easy_ratio * 1.15)
                 bumped = True
-            if self.moderate_ratio < 0.95:
-                self.moderate_ratio = min(0.95, self.moderate_ratio * 1.10)
+            if self._base_moderate_ratio < 0.95:
+                self._base_moderate_ratio = min(0.95, self._base_moderate_ratio * 1.10)
                 bumped = True
             # Recalculate
-            active = n_hard + int(n_mod * self.moderate_ratio) + int(n_easy * self.easy_ratio)
+            active = n_hard + int(n_mod * self._base_moderate_ratio) + int(n_easy * self._base_easy_ratio)
             active_ratio = active / n_total
             if not bumped:
                 break
 
+        # Sync current ratios with adapted base ratios
+        self.easy_ratio = self._base_easy_ratio
+        self.moderate_ratio = self._base_moderate_ratio
+
         self._adapted = True
+        self._adapt_count += 1
+        self._classify_dirty = True  # force reclassification on next sample
 
         # Only return info if ratios actually changed
-        changed = (abs(self.easy_ratio - old_er) > 0.001 or
-                   abs(self.moderate_ratio - old_mr) > 0.001)
+        changed = (abs(self._base_easy_ratio - old_er) > 0.001 or
+                   abs(self._base_moderate_ratio - old_mr) > 0.001)
         if not changed:
             return None
-
-        self._classify_dirty = True  # force reclassification on next sample
 
         return {
             "old_easy_ratio": old_er,
             "old_moderate_ratio": old_mr,
-            "new_easy_ratio": self.easy_ratio,
-            "new_moderate_ratio": self.moderate_ratio,
+            "new_easy_ratio": self._base_easy_ratio,
+            "new_moderate_ratio": self._base_moderate_ratio,
             "n_easy": n_easy,
             "n_moderate": n_mod,
             "n_hard": n_hard,
             "active": active,
             "active_ratio": active_ratio,
+            "adapt_count": self._adapt_count,
         }
 
 
@@ -450,8 +656,8 @@ def suggest_afss_params(
     batch_size: int = 16,
     epochs: int = 300,
     num_classes: int = 10,
-    easy_thresh: float = 0.8,
-    hard_thresh: float = 0.3,
+    easy_thresh: float = 0.85,
+    hard_thresh: float = 0.55,
 ) -> Dict:
     """
     Automatically recommend AFSS hyperparameters based on dataset characteristics.

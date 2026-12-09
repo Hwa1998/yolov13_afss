@@ -9,6 +9,8 @@
 
 本项目基于 [YOLOv13](https://github.com/iMoonLab/yolov13) 目标检测框架，集成并复现了 CVPR 2026 论文 **"Does YOLO Really Need to See Every Training Image in Every Epoch?"** 中提出的 **AFSS（Anti-Forgetting Sampling Strategy，防遗忘采样策略）**，并在此基础上进行了多项工程化改进与自适应增强，旨在为工业缺陷检测等场景提供高效的模型训练加速方案。
 
+> 注意：本项目在重构过程中借助了 AI 助手，项目代码中可能留下明显的 AI 处理痕迹。
+
 ### 核心思想
 
 传统训练中，每个 epoch 所有训练图像都全量参与训练。AFSS 通过评估每张图像的学习充分性，将图像分为 **Easy / Moderate / Hard** 三个难度级别，并按差异化策略进行采样：
@@ -140,7 +142,7 @@ model.train(data='cfg/datasets/your_data.yaml', epochs=300)
 | **自适应调参** | 无 | `adapt_ratios()` 基于真实难度分布动态修正采样比例 |
 | **活跃集保护** | 无显式约束 | 强制活跃集 ≥ 25% 且 ≥ batch_size × 16 |
 | **小数据集安全** | 无 | < 2000 张图像时自动禁用 AFSS |
-| **检测头兼容** | 仅标准 Detect | 同时支持 `Detect` 和 `Detect_NMSFree`（YOLOv13 特有检测头） |
+| **检测头兼容** | 仅标准 Detect | 同时支持 `Detect` 和 `Detect_NMSFree` |
 | **框架集成** | 独立训练循环 | 集成到 Ultralytics YOLO 框架 |
 
 ### 双重自适应机制
@@ -234,4 +236,3 @@ AFSS: Adapted ratios based on real distribution (Easy 1200, Moderate 2300, Hard 
 ## 许可证
 
 本项目遵循 [AGPL-3.0 License](./LICENSE)，与 YOLOv13 保持一致。
-# yolov13_afss

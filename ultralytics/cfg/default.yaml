@@ -36,12 +36,28 @@ resume: False # (bool) resume training from last checkpoint
 # AFSS (Anti-Forgetting Sampling Strategy) - CVPR 2026
 afss: False # (bool) enable Anti-Forgetting Sampling Strategy for faster training
 afss_auto_tune: False # (bool) auto-tune AFSS params based on dataset size (overrides manual values)
-afss_easy_thresh: 0.8 # (float) sufficiency threshold above which image is classified as Easy
-afss_hard_thresh: 0.3 # (float) sufficiency threshold below which image is classified as Hard
+afss_easy_thresh: 0.85 # (float) original-AFSS Easy threshold; image is Easy above this value
+afss_hard_thresh: 0.55 # (float) original-AFSS Hard threshold; image is Hard below this value
 afss_easy_ratio: 0.02 # (float) fraction of Easy images sampled per epoch (~2%)
 afss_moderate_ratio: 0.4 # (float) fraction of Moderate images sampled per epoch (~40%)
 afss_update_interval: 5 # (int) epochs between per-image metric updates
 afss_warmup_epochs: 10 # (int) initial epochs before AFSS activates (full coverage)
+# AFSS optimization options (P0-P2); currently supported for single-GPU training
+afss_progressive_ratio: True # (bool) progressively increase easy/moderate ratios in late training for deep feature refinement
+afss_dynamic_thresh: True # (bool) dynamically raise thresholds in late training to keep more images in Moderate
+afss_auto_fallback: True # (bool) auto-disable AFSS if validation mAP degrades below baseline
+afss_object_level: True # (bool) object-level sufficiency: downgrade Easy to Moderate if small/rare objects missed
+afss_class_aware: True # (bool) class-aware sampling: force-include images with weak classes
+afss_multi_adapt: True # (bool) re-run adapt_ratios periodically (every 3 eval cycles) instead of only once
+afss_bn_sync: False # (bool) sync BN running stats on full dataset during AFSS evaluation
+afss_sample_eval: True # (bool) evaluate on random 20% subset for large datasets to reduce overhead
+afss_progressive_easy_max: 0.15 # (float) late-stage target, never below the current base easy_ratio
+afss_progressive_mod_max: 0.70 # (float) late-stage target, never below the current base moderate_ratio
+afss_dynamic_thresh_max_easy: 0.92 # (float) max easy_thresh when dynamic threshold is enabled
+afss_dynamic_thresh_max_hard: 0.65 # (float) max hard_thresh when dynamic threshold is enabled
+afss_small_area_ratio: 0.02 # (float) objects smaller than this fraction of image area are "small" (object-level)
+afss_weak_class_thresh: 0.7 # (float) classes with mean sufficiency below this are "weak" (class-aware)
+afss_eval_sample_ratio: 0.2 # (float) fraction of dataset to evaluate when sample eval is enabled
 amp: True # (bool) Automatic Mixed Precision (AMP) training, choices=[True, False], True runs AMP check
 fraction: 1.0 # (float) dataset fraction to train on (default is 1.0, all images in train set)
 profile: False # (bool) profile ONNX and TensorRT speeds during training for loggers
